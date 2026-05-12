@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CryptoAutoProver</title>
+    <link rel="stylesheet" href="/static/styles.css?v=figma-shell-7" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="项目导航">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">C</div>
+          <div>
+            <h1>CryptoAutoProver</h1>
+            <p>证明与计算调度器</p>
+          </div>
+        </div>
+
+        <div class="sidebar-action">
+          <button id="newWorkspaceButton" class="button button-primary button-full" title="创建新的独立项目">＋ 新建证明任务</button>
+        </div>
+
+        <section class="sidebar-section">
+          <div class="sidebar-title">最近项目</div>
+          <nav id="workspaceList" class="workspace-list" aria-label="项目列表">
+            <div class="sidebar-empty">正在加载项目</div>
+          </nav>
+        </section>
+
+        <section class="sidebar-section sidebar-section-bottom">
+          <div class="sidebar-title">系统</div>
+          <button id="logJumpButton" class="sidebar-link" type="button">全局执行历史</button>
+          <div id="workspaceHint" class="sidebar-hint">当前项目会自动保存。</div>
+        </section>
+      </aside>
+
+      <main class="main-shell">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="sidebarToggle" class="icon-button mobile-only" type="button" title="显示或隐藏项目栏">☰</button>
+            <div class="topbar-divider"></div>
+            <div>
+              <div class="eyebrow">项目</div>
+              <h2 id="projectTitle">等待同步</h2>
+            </div>
+            <span id="statusBadge" class="status-badge">未开始</span>
+          </div>
+          <div class="topbar-actions">
+            <span id="refreshState" class="refresh-pill">自动刷新开启</span>
+            <button id="stepButton" class="button button-primary" title="手动触发一次调度；正常情况下前后端会自动推进">继续执行</button>
+            <button id="refreshButton" class="button">刷新</button>
+          </div>
+        </header>
+
+        <section class="summary-strip" aria-label="项目摘要">
+          <div>
+            <span>总目标</span>
+            <button id="goalToggle" class="inline-toggle" type="button">展开</button>
+            <strong id="currentGoal">-</strong>
+          </div>
+          <div>
+            <span>当前步骤</span>
+            <strong id="currentStep">-</strong>
+          </div>
+          <div>
+            <span>卡点</span>
+            <strong id="currentBlocker">-</strong>
+          </div>
+        </section>
+
+        <div class="workbench">
+          <section class="tree-pane" aria-label="执行流水线">
+            <div class="tree-toolbar">
+              <div class="toolbar-title">
+                <span aria-hidden="true">▦</span>
+                <strong>执行流水线</strong>
+              </div>
+              <div class="legend">
+                <span><i class="dot running"></i>进行中</span>
+                <span><i class="dot success"></i>成功</span>
+                <span><i class="dot system-error"></i>系统错误</span>
+                <span><i class="dot math-error"></i>数学错误</span>
+                <span><i class="dot intervention"></i>介入</span>
+                <a id="reportDownload" class="icon-link" href="#" download hidden title="下载最终报告">下载报告</a>
+              </div>
+            </div>
+            <div class="tree-canvas custom-scrollbar">
+              <div id="branchTreeCanvas" class="tree-stage"></div>
+            </div>
+          </section>
+
+          <aside class="node-panel" aria-label="节点详情">
+            <div id="nodePanelContent" class="node-panel-content"></div>
+          </aside>
+        </div>
+
+        <section id="logDrawer" class="log-drawer collapsed" aria-label="全局日志控制台">
+          <button id="logDrawerToggle" class="log-drawer-head" type="button">
+            <span>▣ 全局日志控制台</span>
+            <strong id="logDrawerState">展开</strong>
+          </button>
+          <div id="rawLogContent" class="raw-log custom-scrollbar"></div>
+        </section>
+      </main>
+    </div>
+
+    <div id="interventionModalHost" hidden></div>
+    <div id="toast" class="toast" hidden></div>
+    <script src="/static/app.js?v=figma-shell-16"></script>
+  </body>
+</html>

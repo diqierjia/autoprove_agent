@@ -1,0 +1,2 @@
+"""CryptoAutoProver local prototype package."""
+

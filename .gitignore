@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+test_*.py
+*_test.py
+
+.env
+data/*
+!data/.gitkeep
+runtime/
+skill-build/
+lean_workspace/.lake/
+lean_workspace/CryptoAutoProver/Tasks/*.lean

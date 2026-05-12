@@ -1,0 +1,5 @@
+# Python runtime dependencies
+#
+# The application currently uses only the Python standard library.
+# Keep this file so deployment tooling can install project dependencies with:
+#   pip install -r requirements.txt
