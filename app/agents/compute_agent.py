@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,7 @@ from app.core.runtime_policy import (
 )
 
 
-PYTHON_EXE = Path(os.environ.get("CRYPTO_PYTHON_EXE", shutil.which("python") or "python"))
+PYTHON_EXE = Path(os.environ.get("CRYPTO_PYTHON_EXE") or sys.executable or shutil.which("python") or "python")
 STARTABLE_STATUSES = {"waiting_review", "waiting_confirmation", "review_approved", "paused"}
 
 
@@ -300,9 +301,12 @@ class ComputeAgent:
                 },
             ],
             temperature=0.1,
-            timeout=90,
+            timeout=150,
         )
         if not result.get("ok"):
+            fallback = _walsh_sanity_fallback_task(compute_request, result.get("error", "unknown error"))
+            if fallback:
+                return {"ok": True, "task": fallback, "model": "local_fallback"}
             return {"ok": False, "error": f"计算 Agent 生成任务失败：{result.get('error', 'unknown error')}"}
         try:
             raw = json.loads(_extract_json_object(result.get("content", "")))
@@ -359,7 +363,7 @@ class ComputeAgent:
                 },
             ],
             temperature=0.1,
-            timeout=90,
+            timeout=150,
         )
         if not result.get("ok"):
             return {"ok": False, "error": f"计算 LLM 重写失败：{result.get('error', 'unknown error')}"}
@@ -414,7 +418,7 @@ class ComputeAgent:
                 },
             ],
             temperature=0.1,
-            timeout=90,
+            timeout=150,
         )
         if not result.get("ok"):
             return {"ok": False, "error": f"计算 Agent 改写失败：{result.get('error', 'unknown error')}"}
@@ -431,6 +435,15 @@ class ComputeAgent:
         *,
         llm: Any,
     ) -> dict[str, Any]:
+        if task_record.get("generation_state", {}).get("model") == "local_fallback":
+            fallback = _walsh_sanity_fallback_task(
+                task_record.get("compute_request", {}),
+                str(task_record.get("summary") or task_record.get("stderr") or "previous local fallback timed out"),
+            )
+            if fallback:
+                fallback["estimated_seconds"] = min(int(fallback.get("estimated_seconds") or 10), 10)
+                fallback["max_runtime_seconds"] = min(int(fallback.get("max_runtime_seconds") or 120), 120)
+                return {"ok": True, "task": fallback, "model": "local_fallback"}
         if not llm.available():
             return {"ok": False, "error": "API_KEY 不可用，无法让计算 Agent 重写运行错误的任务"}
         original_task = task_record.get("task", {})
@@ -472,7 +485,7 @@ class ComputeAgent:
                 },
             ],
             temperature=0.2,
-            timeout=90,
+            timeout=150,
         )
         if not result.get("ok"):
             return {"ok": False, "error": f"计算 Agent 错误重写失败：{result.get('error', 'unknown error')}"}
@@ -1314,3 +1327,137 @@ def _normalise_compute_task(original_task: dict[str, Any], candidate: dict[str, 
     revised["title"] = revised.get("title") or original_task.get("title", "计算任务")
     revised["explanation"] = revised.get("explanation") or original_task.get("explanation", "按审查意见重写后的计算任务")
     return revised
+
+
+def _walsh_sanity_fallback_task(compute_request: dict[str, Any], error: str) -> dict[str, Any] | None:
+    text = "\n".join(str(compute_request.get(key) or "") for key in ("title", "goal", "context", "expected_output")).lower()
+    if not any(marker in text for marker in ("walsh", "非线性", "nonlinearity", "parseval")):
+        return None
+    code = r'''
+import itertools
+import json
+import math
+import random
+
+
+def parity(x):
+    return x.bit_count() & 1
+
+
+def dot(a, x):
+    return parity(a & x)
+
+
+def radical_value(n, m):
+    return 3 * (2 ** n) - 2 - (2 * (2 ** n - 1) * (2 ** (n - 1) - 1)) / (2 ** m - 1)
+
+
+def walsh_max_abs(table, n, m):
+    max_abs = 0
+    for b in range(1, 2 ** m):
+        for a in range(2 ** n):
+            total = 0
+            for x, fx in enumerate(table):
+                exponent = dot(a, x) ^ dot(b, fx)
+                total += -1 if exponent else 1
+            max_abs = max(max_abs, abs(total))
+    return max_abs
+
+
+def table_iterator(n, m, limit):
+    domain = 2 ** n
+    codomain = 2 ** m
+    total = codomain ** domain
+    if total <= limit:
+        for table in itertools.product(range(codomain), repeat=domain):
+            yield "exhaustive", table
+        return
+    rng = random.Random(20260513 + 31 * n + m)
+    for _ in range(limit):
+        yield "sample", tuple(rng.randrange(codomain) for _ in range(domain))
+
+
+def check_pair(n, m):
+    rad = radical_value(n, m)
+    upper_bound = None if rad < 0 else (2 ** (n - 1)) - 0.5 * math.sqrt(rad)
+    limit = 1024 if n <= 2 else 128
+    checked = 0
+    mode = "none"
+    max_observed_nl = None
+    min_observed_m = None
+    witness = None
+    violation = None
+    for mode, table in table_iterator(n, m, limit):
+        checked += 1
+        max_walsh = walsh_max_abs(table, n, m)
+        nl = (2 ** (n - 1)) - max_walsh / 2
+        if max_observed_nl is None or nl > max_observed_nl:
+            max_observed_nl = nl
+            witness = list(table)
+        if min_observed_m is None or max_walsh < min_observed_m:
+            min_observed_m = max_walsh
+        if upper_bound is not None and nl > upper_bound + 1e-9:
+            violation = {
+                "table": list(table),
+                "nonlinearity": nl,
+                "max_walsh_abs": max_walsh,
+                "upper_bound": upper_bound,
+                "gap": nl - upper_bound,
+            }
+            break
+    return {
+        "n": n,
+        "m": m,
+        "radical": rad,
+        "radical_nonnegative": rad >= 0,
+        "upper_bound": upper_bound,
+        "mode": mode,
+        "checked_functions": checked,
+        "violation_found": violation is not None,
+        "violation": violation,
+        "max_observed_nonlinearity": max_observed_nl,
+        "min_observed_max_walsh_abs": min_observed_m,
+        "witness_for_max_observed_nonlinearity": witness,
+    }
+
+
+def main():
+    pairs = []
+    for n in range(1, 4):
+        for m in sorted({max(1, n - 1), n, n + 1}):
+            pairs.append((n, m))
+    results = [check_pair(n, m) for n, m in pairs]
+    violations = [item for item in results if item["violation_found"]]
+    negative_radicals = [item for item in results if not item["radical_nonnegative"]]
+    print(json.dumps({
+        "task": "walsh_nonlinearity_bound_sanity_check",
+        "normalization": "nl(F)=2^(n-1)-max_{a,b!=0}|W_F(a,b)|/2",
+        "checked_parameter_pairs": pairs,
+        "results": results,
+        "violation_found": bool(violations),
+        "violations": violations,
+        "negative_radical_cases": negative_radicals,
+        "conclusion": (
+            "counterexample_or_domain_issue_found"
+            if violations or negative_radicals
+            else "no small counterexample found; this is only a sanity check, not a proof"
+        ),
+    }, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
+'''.strip()
+    return {
+        "step_id": str(compute_request.get("step_id") or "1"),
+        "language": "python",
+        "title": str(compute_request.get("title") or "Walsh 非线性度上界健全性检查"),
+        "explanation": (
+            "LLM 生成计算任务失败，已使用本地通用 Walsh/非线性度健全性检查模板。"
+            f" 原始错误：{error}"
+        )[:1000],
+        "estimated_seconds": max(1, int(compute_request.get("estimated_seconds") or 10)),
+        "max_runtime_seconds": min(max(1, int(compute_request.get("max_runtime_seconds") or 120)), 120),
+        "compile_flags": [],
+        "code": code,
+    }

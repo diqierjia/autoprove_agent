@@ -128,7 +128,7 @@ def _build_report(
     elif stats:
         resolutions.append("已执行针对性计算任务并提取出中间结构化事实。")
     if problems:
-        resolutions.append("LLM 返回格式或超时问题已被记录到全局日志；系统使用本地保守调度继续推进，避免直接丢失任务状态。")
+        resolutions.append("LLM 返回格式或超时问题已被记录到全局日志；系统会等待后自动重试，不会用本地计划冒充主 LLM 决策。")
     if interventions:
         resolutions.append("系统把缺失的目标约束或上下文转化为明确的用户介入请求，而不是伪造结论。")
 
@@ -245,6 +245,11 @@ def _build_auto_continue(
         return blocked("任务已完成")
     if mainline.get("waiting_user_intervention") or (interventions and mainline.get("waiting_user_intervention")):
         return blocked("等待用户介入")
+    next_llm_retry_at = _parse_time(mainline.get("next_llm_retry_at"))
+    if next_llm_retry_at is not None and datetime.now(timezone.utc) < next_llm_retry_at:
+        return blocked(f"等待主 LLM 自动重试：{mainline.get('next_llm_retry_at')}")
+    if next_llm_retry_at is not None:
+        return runnable("主 LLM 自动重试")
     if running_tasks:
         return blocked("计算任务运行中")
     if pending_tasks:

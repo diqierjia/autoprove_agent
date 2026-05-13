@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -14,7 +15,7 @@ from .paths import DEFAULT_ENV_PATH, RUNTIME_DIR
 from .runtime_policy import DEFAULT_MAX_RUNTIME_SECONDS
 
 
-BASE_URL = "https://api.kaopuapi.xyz"
+BASE_URL = "https://api.kaopuapi.xyz/v1"
 MODEL_ID = "gpt-5.5"
 MAIN_CONTROLLER_TIMEOUT_SECONDS = 120
 LLM_REQUEST_LOG_DIR = RUNTIME_DIR / "llm_requests"
@@ -288,6 +289,10 @@ def _build_main_controller_system_prompt() -> str:
             "10. 对于用户明确要求证明、Walsh 变换证明、Parseval 用法说明或形式化验证的目标，主控制器不得自己推进自然语言证明，也不得把证明步骤写成 被调用agent=主 LLM；证明推进步骤必须写成 数学证明 Agent，Lean 转化/编译步骤必须写成 LeanAgent。",
             "11. 证明型目标不能仅靠 dispatch_compute 或数值验证完成。计算只能用于发现方向错误、反例或辅助生成中间事实；若数值结果显示上界为负、公式不成立、存在反例或与非负性矛盾，必须 request_user_intervention 请求用户确认公式，不能继续证明或 complete。",
             "12. dispatch_proof 的 proof_task.goal/context 是单步自然语言证明目标，来源应是数学证明 Agent 的下一步推导；主控制器只负责调度，不直接输出 theorem statement/by_block，也不写自然语言证明正文。",
+            "13. dispatch_proof 必须足够小，能被 Lean 转化 LLM 变成一个 theorem 并在 60 秒内编译。禁止把完整主定理、完整定义体系、max/sqrt/Parseval 全链条、或“定义并证明公式”等复合任务作为一个 dispatch_proof。",
+            "14. 若目标涉及 Walsh/Parseval/非线性度/max/sqrt 等复杂证明，plan 必须拆成多个小步骤：先做公式健全性计算或局部代数 lemma，再做单个不等式/单个恒等式/单个平均值事实。每个证明步骤只证明一个局部事实。",
+            "15. 如果 blackboard 最近显示 Lean 转化失败、Lean 编译超时、import 不存在或逻辑失败，下一步必须 replan 或 dispatch 一个更小、更基础的 lemma；不得 request_retry 原样重试同一个大 proof_task。",
+            "16. complete 可以给出完整自然语言证明报告，但必须基于已经通过的局部计算/证明事实；如果 Lean 只验证了局部 lemma，应在报告中明确哪些部分是 Lean 局部验证，哪些部分是数学文字推导。",
             "",
             "所有 action payload 协议如下，输出必须满足对应 action_type 的结构：",
             _json_pretty(_output_contract()),
@@ -391,19 +396,35 @@ class LLMClient:
         }
         request_body_text = json.dumps(body, ensure_ascii=False)
         request_log_path = _write_raw_llm_request_body(request_body_text)
-        request = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=request_body_text.encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            content = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
-            return {"ok": True, "content": content, "model": self.model_id, "request_log_path": request_log_path}
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-            return {"ok": False, "error": _safe_error(exc), "request_log_path": request_log_path}
+        last_error: BaseException | None = None
+        for attempt in range(3):
+            request = urllib.request.Request(
+                f"{self.base_url}/chat/completions",
+                data=request_body_text.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "CryptoAutoProver/0.1",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                content = payload.get("choices", [{}])[0].get("message", {}).get("content", "")
+                return {"ok": True, "content": content, "model": self.model_id, "request_log_path": request_log_path}
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                break
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+            except json.JSONDecodeError as exc:
+                last_error = exc
+                break
+        return {"ok": False, "error": _safe_error(last_error or RuntimeError("LLM request failed")), "request_log_path": request_log_path}
 
     def propose_action(self, summary: dict[str, Any], latest_user_input: str | None) -> dict[str, Any]:
         """基于黑板摘要和最新用户输入，请模型产出下一步控制动作。"""

@@ -191,10 +191,11 @@ def _validate_plan_proof_semantics(plan: dict[str, Any]) -> tuple[bool, str]:
         task_type = str(step.get("任务类型") or "")
         agent = str(step.get("被调用agent") or "")
         content = str(step.get("内容") or "")
-        proof_like = "证明" in task_type or any(
+        report_like = any(word in task_type for word in ["报告", "总结", "汇总", "整理"])
+        proof_like = not report_like and ("证明" in task_type or any(
             word in content
             for word in ["自然语言证明推导", "证明推导", "生成证明", "写证明", "形式化证明", "Lean 证明任务"]
-        )
+        ))
         if proof_like and "主 LLM" in agent:
             return False, f"plan.执行步骤[{index}] proof/formalization step must use 数学证明 Agent or LeanAgent, not 主 LLM"
     return True, ""

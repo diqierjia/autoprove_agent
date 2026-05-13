@@ -16,7 +16,17 @@ UNKNOWN_IDENTIFIER_RE = re.compile(r"unknown (constant|identifier)|unexpected to
 TYPE_MISMATCH_RE = re.compile(r"type mismatch|application type mismatch|failed to synthesize", re.IGNORECASE)
 TACTIC_FAILED_RE = re.compile(r"tactic .*failed|unsolved goals|no goals to be solved", re.IGNORECASE)
 IMPORT_REPLACEMENTS = {
-    "Mathlib.Algebra.BigOperators.Basic": "Mathlib.Algebra.BigOperators.Group.Finset.Basic",
+    "Mathlib": [
+        "Mathlib.Data.ZMod.Basic",
+        "Mathlib.Data.Finset.Basic",
+        "Mathlib.Algebra.BigOperators.Group.Finset.Basic",
+        "Mathlib.Tactic",
+    ],
+    "Mathlib.Algebra.BigOperators.Basic": ["Mathlib.Algebra.BigOperators.Group.Finset.Basic"],
+    "Mathlib.Algebra.BigOperators.Group.Finset": ["Mathlib.Algebra.BigOperators.Group.Finset.Basic"],
+    "Mathlib.Data.Rat.Basic": ["Mathlib.Data.Rat.Lemmas"],
+    "Mathlib.Data.Rat.Order": ["Mathlib.Data.Rat.Lemmas"],
+    "Mathlib.Data.Rat.Cast": ["Mathlib.Data.Rat.Cast.Defs"],
 }
 
 
@@ -51,7 +61,7 @@ class LeanAgent:
         file_path.write_text(content, encoding="utf-8")
         return file_path, content
 
-    def translate_natural_step(self, task: dict[str, Any], *, llm: Any, timeout: int = 90) -> dict[str, Any]:
+    def translate_natural_step(self, task: dict[str, Any], *, llm: Any, timeout: int = 150) -> dict[str, Any]:
         if not llm or not llm.available():
             return {"ok": False, "error": "API_KEY 不可用，无法让 Lean 转化 LLM 生成 Lean4 任务"}
 
@@ -65,6 +75,14 @@ class LeanAgent:
                         "Translate only this single step into a Lean4 theorem task for the sandbox. "
                         "Return exactly one JSON object with lean_task. Do not include markdown. "
                         "Use Mathlib-compatible Lean4. Prefer small, checkable statements over broad research theorems. "
+                        "Do not use the umbrella import Mathlib; choose narrow Mathlib imports needed by the theorem. "
+                        "Avoid heavy tactics such as norm_num, omega, aesop, ring_nf, linarith, and native_decide unless essential. "
+                        "Prefer tiny lemmas that compile with exact, intro, apply, rw, simp, constructor, cases, or trivial. "
+                        "For Finset sums, prefer explicit forms like s.sum (fun x => ...) over binder notation ∑ x in s, ... . "
+                        "Do not use obsolete theorem names such as Finset.filter_insert_of_pos or Finset.filter_insert_of_neg; "
+                        "use simp [Finset.filter_insert, h] or direct Finset.filter_insert rewrites instead. "
+                        "If the step mentions full definitions, maxima, square roots, Parseval, Walsh transforms, or nonlinearity, "
+                        "do not formalize the full step at once; extract one narrow algebra/order/list identity that supports it. "
                         "If the natural-language step is too broad to formalize as one theorem, create the narrowest "
                         "faithful theorem for the stated step and explain the limitation in notes."
                     ),
@@ -93,6 +111,8 @@ class LeanAgent:
                                 "statement must be a non-empty Lean proposition.",
                                 "by_block must be Lean code after ':= by' and must not include the words 'theorem' or ':= by'.",
                                 "Do not use sorry, admit, axiom, unsafe, or placeholder proofs.",
+                                "Avoid imports that are not present in current Mathlib releases, such as Mathlib.Data.Rat.Basic.",
+                                "Avoid notation that needs broad imports when a simple expression works.",
                                 "Do not change the fixed template responsibilities: imports, namespace, theorem header, and by_block are separate fields.",
                                 "If the whole user theorem is too large for one Lean theorem, formalize the current single proof step and put the mismatch risk in notes.",
                             ],
@@ -353,9 +373,13 @@ def _normalise_imports(imports: list[Any]) -> list[str]:
         name = str(item).strip()
         if not name:
             continue
-        name = IMPORT_REPLACEMENTS.get(name, name)
-        if name in seen:
-            continue
-        seen.add(name)
-        normalised.append(name)
+        replacements = IMPORT_REPLACEMENTS.get(name, [name])
+        if isinstance(replacements, str):
+            replacements = [replacements]
+        for replacement in replacements:
+            import_name = str(replacement).strip()
+            if not import_name or import_name in seen:
+                continue
+            seen.add(import_name)
+            normalised.append(import_name)
     return normalised or ["Mathlib.Data.Nat.Basic"]

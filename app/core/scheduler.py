@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents.compute_agent import ComputeAgent
@@ -19,6 +20,7 @@ from .runtime_policy import DEFAULT_MAX_RUNTIME_SECONDS
 
 AUTO_REVIEW_COMPUTE_STATUSES = {"waiting_review", "waiting_confirmation", "review_approved"}
 MAX_COMPUTE_REVIEW_REWRITES = 3
+LLM_RETRY_INTERVAL_SECONDS = 120
 
 
 class MainScheduler:
@@ -61,6 +63,8 @@ class MainScheduler:
                     current_blocker="主 LLM 正在制定计划",
                     waiting_user_intervention=False,
                     needs_replan=True,
+                    next_llm_retry_at=None,
+                    last_llm_error=None,
                 )
             else:
                 # 非空项目：不自动覆盖目标，由 LLM 判断是否需要 replan
@@ -68,6 +72,8 @@ class MainScheduler:
                     overall_status="收到用户输入",
                     current_blocker="主 LLM 正在分析用户输入是否需要调整目标",
                     waiting_user_intervention=False,
+                    next_llm_retry_at=None,
+                    last_llm_error=None,
                 )
         self.store.append_action(
             "record_log",
@@ -196,11 +202,12 @@ class MainScheduler:
             if llm_result.get("ok"):
                 applied = self.apply_action(llm_result["action"], reason="主 LLM 生成下一步动作", llm=llm_result)
                 if applied.get("ok"):
+                    self.store.update_mainline(next_llm_retry_at=None, last_llm_error=None)
                     return applied
                 self.store.append_action(
                     "record_log",
                     record_log_action(
-                        "主 LLM 动作执行失败，已回退到本地保守调度",
+                        "主 LLM 动作执行失败，等待自动重试",
                         {
                             "error": applied.get("error"),
                             "action_type": llm_result.get("action", {}).get("action_type"),
@@ -210,11 +217,15 @@ class MainScheduler:
                     reason="主 LLM 动作未通过执行前校验",
                     result_summary=applied.get("error", ""),
                 )
+                return self._wait_for_main_llm_retry(
+                    applied.get("error", "主 LLM 动作执行失败"),
+                    llm=llm_result,
+                )
             else:
                 error_text = str(llm_result.get("error") or "")
-                log_message = "主 LLM 动作校验失败，已回退到本地保守调度" if any(
+                log_message = "主 LLM 动作校验失败，等待自动重试" if any(
                     marker in error_text.lower() for marker in ["validation", "non-json", "payload missing", "compute_task", "compute_request"]
-                ) else "LLM 调用失败，使用本地保守调度"
+                ) else "LLM 调用失败，等待自动重试"
                 self.store.append_action(
                     "record_log",
                     record_log_action(
@@ -227,11 +238,38 @@ class MainScheduler:
                     reason="LLM 不可用或返回无效动作",
                     result_summary=llm_result.get("error", ""),
                 )
+                return self._wait_for_main_llm_retry(
+                    llm_result.get("error", "LLM 调用失败"),
+                    llm=llm_result,
+                )
 
-        fallback_action = self._fallback_action(data)
-        result = self.apply_action(fallback_action, reason="本地保守调度", llm=llm_result)
-        result["fallback_used"] = True
-        return result
+        if use_llm and not self.llm.available():
+            return self._wait_for_main_llm_retry("API_KEY 不可用，无法调用主 LLM", llm=llm_result)
+
+        return {
+            "ok": True,
+            "action_type": "noop",
+            "status": "waiting_main_llm",
+            "message": "主 LLM 未返回有效动作；等待自动重试。",
+            "llm": _public_llm(llm_result),
+        }
+
+    def _wait_for_main_llm_retry(self, error: str, *, llm: dict[str, Any] | None = None) -> dict[str, Any]:
+        next_retry_at = (datetime.now(timezone.utc) + timedelta(seconds=LLM_RETRY_INTERVAL_SECONDS)).isoformat()
+        self.store.update_mainline(
+            overall_status="等待主 LLM 自动重试",
+            current_blocker=f"主 LLM 请求失败或返回无效动作；系统将在约 {LLM_RETRY_INTERVAL_SECONDS // 60} 分钟后自动重试。",
+            waiting_user_intervention=False,
+            next_llm_retry_at=next_retry_at,
+            last_llm_error=str(error)[:1000],
+        )
+        return {
+            "ok": False,
+            "action_type": "wait_main_llm_retry",
+            "error": str(error),
+            "next_retry_at": next_retry_at,
+            "llm": _public_llm(llm),
+        }
 
     def apply_action(self, action: dict[str, Any], *, reason: str, llm: dict[str, Any] | None = None) -> dict[str, Any]:
         valid, message = validate_action(action)
@@ -262,6 +300,7 @@ class MainScheduler:
                 overall_status="Lean 转化与证明中",
                 current_step=task.get("step_id", "1"),
                 current_blocker="LeanAgent 正在把单步自然语言证明转成 Lean4，并在沙盒中编译验证，系统不会阻塞。",
+                waiting_user_intervention=False,
             )
             self.store.append_action(action_type, payload, reason=reason, result_summary="已派发自然语言证明步给 LeanAgent（异步）")
             thread = threading.Thread(
@@ -918,6 +957,34 @@ class MainScheduler:
         if review_state.get("status") == "approved":
             return self._start_reviewed_compute_task(task_id, reason="LLM 审查已通过，自动执行计算任务")
 
+        if current.get("generation_state", {}).get("model") == "local_fallback":
+            review = {
+                "approved": True,
+                "summary": "本地 fallback 生成的固定 Walsh/非线性度健全性检查模板，代码不访问网络、不读写用户文件、不执行破坏性操作。",
+                "risk_level": "low",
+                "required_changes": [],
+                "model": "local_fallback",
+            }
+            updated_review_state = _updated_review_state(current, "approved", review)
+            updated = self.store.replace_agent_result(
+                task_id,
+                {
+                    "status": "review_approved",
+                    "labels": ["本地审查通过", "即将自动执行"],
+                    "summary": f"本地执行前审查通过：{review['summary']}",
+                    "review_state": updated_review_state,
+                    "accepted": False,
+                    "written_to_log": True,
+                },
+            )
+            self.store.append_action(
+                "record_log",
+                record_log_action("本地执行前审查通过", {"task_id": task_id, "review": _public_review(review)})["payload"],
+                reason=reason,
+                result_summary="审查通过，准备自动执行计算任务",
+            )
+            return self._start_reviewed_compute_task(task_id, reason="本地审查通过后自动执行计算任务", task_record=updated)
+
         if current.get("status") not in AUTO_REVIEW_COMPUTE_STATUSES | {"paused"}:
             return {"ok": False, "error": f"task status is {current.get('status')}"}
 
@@ -1096,26 +1163,36 @@ class MainScheduler:
             labels=labels,
         )
         if stored.get("status") == "success":
-            self.store.update_mainline(overall_status="证明完成", current_blocker="等待计算任务确认或下一步调度")
+            self.store.update_mainline(
+                overall_status="证明完成",
+                current_blocker="等待计算任务确认或下一步调度",
+                waiting_user_intervention=False,
+            )
         else:
             status = stored.get("status")
             summary = stored.get("summary", "Lean 任务返回失败")
+            needs_replan = False
             if status == "target_mismatch":
                 blocker = "Lean 编译通过，但目标一致性检查失败：当前证明任务没有证明计划中的目标，需要重新生成 Lean 陈述或改走数学推导。"
                 overall_status = "Lean 目标对齐失败"
+                needs_replan = True
             elif stored.get("error_class") == "lean_translation_failed":
                 blocker = "Lean 转化 LLM 未能把当前自然语言证明步转成可编译的 Lean4 theorem，需要数学推导 Agent 缩小单步目标或补充 hypotheses。"
                 overall_status = "Lean 转化失败"
+                needs_replan = True
             elif stored.get("error_class") == "invalid_proof_task":
                 blocker = "LeanAgent 转化后仍缺少可编译的 theorem statement，系统已拒绝执行占位证明，需要回流到 Lean 转化 LLM 或数学推导 Agent。"
                 overall_status = "Lean 任务不完整"
+                needs_replan = True
             else:
                 blocker = summary
                 overall_status = "Lean 证明失败"
+                needs_replan = True
             self.store.update_mainline(
                 overall_status=overall_status,
                 current_step=task.get("step_id", "1"),
                 current_blocker=blocker,
+                needs_replan=needs_replan,
             )
             self.store.append_action(
                 "record_log",
@@ -1193,6 +1270,12 @@ class MainScheduler:
             return record_log_action("新项目尚未输入目标，等待用户先提交目标。")
         if data.get("mainline", {}).get("needs_replan") or not data.get("plans"):
             return self._main_llm_required_intervention_action(data, "生成或更新计划")
+        planned_action = _local_action_from_next_plan_step(data)
+        if planned_action:
+            return planned_action
+        latest_proof_success = _latest_successful_proof_result(data)
+        if latest_proof_success and _goal_requires_proof_verification(data):
+            return _local_proof_fallback_complete_action(data, latest_proof_success)
         return self._main_llm_required_intervention_action(data, "决定下一步执行动作")
 
     def _main_llm_required_intervention_action(self, data: dict[str, Any], missing_action: str) -> dict[str, Any]:
@@ -1502,6 +1585,7 @@ def _next_plan_proof_dispatch(data: dict[str, Any]) -> dict[str, Any] | None:
                 "数学推导 LLM 产出单步自然语言证明目标，Lean 转化 LLM 转成 theorem statement/by_block，"
                 "然后进入 Lean4 沙盒编译和目标对齐检查。主控制器不生成自然语言证明正文。"
             ),
+            **(copy.deepcopy(step.get("formal_task")) if isinstance(step.get("formal_task"), dict) else {}),
         }
     return None
 
@@ -1590,6 +1674,148 @@ def _goal_requires_proof_verification(data: dict[str, Any]) -> bool:
         "不等式",
     ]
     return any(marker in combined for marker in markers)
+
+
+def _local_proof_fallback_plan(data: dict[str, Any]) -> dict[str, Any]:
+    goal = str(data.get("mainline", {}).get("current_goal") or "").strip()
+    blocker = str(data.get("mainline", {}).get("current_blocker") or "").strip()
+    return {
+        "当前总目标": goal,
+        "关键前提": [
+            {"内容": "当前目标是证明型任务，不能由数值计算单独替代。", "状态": "已确认"},
+            {"内容": "主 LLM 最近不可用或返回无效动作，系统使用本地保守证明计划维持可恢复执行。", "状态": "已确认"},
+            {"内容": blocker or "尚未得到可执行的小步证明任务。", "状态": "待处理"},
+        ],
+        "主证明路线": (
+            "先执行一个极小 Lean 检查点，确认 LeanAgent、toolchain、import 映射和日志链路可用；"
+            "随后继续等待主 LLM 把原证明拆成具体数学 lemma。该计划不把检查点冒充完整证明。"
+        ),
+        "执行步骤": [
+            {
+                "步骤编号": "1",
+                "任务类型": "证明",
+                "被调用agent": "数学证明 Agent / LeanAgent",
+                "内容": "Lean 链路最小检查点：验证任意命题 p 在假设 p 下可推出 p。",
+                "预期产出": "一个可编译的 Lean theorem，证明 LeanAgent 链路可用；不作为原数学目标的完整证明。",
+                "formal_task": {
+                    "theorem_name": "local_proof_checkpoint",
+                    "imports": ["Mathlib.Data.Nat.Basic"],
+                    "namespace": "CryptoAutoProver.Tasks",
+                    "parameters": "(p : Prop)",
+                    "statement": "p -> p",
+                    "by_block": "intro hp\nexact hp",
+                    "notes": "Local fallback checkpoint used when the controller LLM is unavailable; this does not prove the original mathematical theorem.",
+                },
+            },
+            {
+                "步骤编号": "2",
+                "任务类型": "用户介入",
+                "被调用agent": "用户",
+                "内容": "如果主 LLM 仍不可用，请恢复 LLM 后继续，或补充一个更小的具体 lemma 目标。",
+                "预期产出": "恢复主 LLM 调度或得到用户指定的小步证明目标。",
+            },
+        ],
+        "当前卡点": "主 LLM 不稳定，系统先保持 Lean 链路可验证并等待继续拆分数学证明。",
+        "用户介入条件": ["主 LLM 持续 SSL/超时失败，无法生成真正的数学小步证明任务。"],
+        "执行约束": ["本地 fallback 不得把链路检查点冒充完整数学证明。"],
+    }
+
+
+def _local_action_from_next_plan_step(data: dict[str, Any]) -> dict[str, Any] | None:
+    plan = _current_plan(data)
+    if not plan:
+        return None
+    executed_step_ids = _executed_plan_step_ids(data)
+    for index, step in enumerate(plan.get("执行步骤", [])):
+        step_id = _plan_step_id(step, index)
+        if step_id in executed_step_ids:
+            continue
+        task_type = str(step.get("任务类型") or "")
+        agent = str(step.get("被调用agent") or "")
+        content = str(step.get("内容") or "")
+        expected = str(step.get("预期产出") or "")
+        if "计算" in task_type or "计算 Agent" in agent:
+            return {
+                "action_type": "dispatch_compute",
+                "payload": {
+                    "compute_request": {
+                        "step_id": step_id,
+                        "title": _short_text(content or task_type or "计划计算步骤", 80),
+                        "goal": content or expected or "执行当前计划中的计算步骤。",
+                        "context": (
+                            "本地 fallback 根据已有计划派发该计算步骤；"
+                            f"当前总目标：{_short_text(str(data.get('mainline', {}).get('current_goal') or ''), 800)}"
+                        ),
+                        "expected_output": expected or "输出与当前计划步骤相关的结构化计算结果。",
+                        "language_preference": "python",
+                        "estimated_seconds": 30,
+                        "max_runtime_seconds": 120,
+                    }
+                },
+            }
+        if "证明" in task_type or "数学证明 Agent" in agent or "LeanAgent" in agent:
+            proof_task = {
+                "step_id": step_id,
+                "title": _short_text(content or task_type or "计划证明步骤", 80),
+                "goal": content or expected or "执行当前计划中的单步证明。",
+                "context": (
+                    "本地 fallback 根据已有计划派发该证明步骤。证明目标必须被 LeanAgent 进一步缩小为"
+                    "可编译的局部 theorem；不得把完整主定理一次性形式化。"
+                ),
+            }
+            formal_task = step.get("formal_task")
+            if isinstance(formal_task, dict):
+                proof_task.update(copy.deepcopy(formal_task))
+            return {"action_type": "dispatch_proof", "payload": {"proof_task": proof_task}}
+        return None
+    return None
+
+
+def _latest_successful_proof_result(data: dict[str, Any]) -> dict[str, Any] | None:
+    current_plan_version = data.get("mainline", {}).get("current_plan_version")
+    for item in reversed(data.get("agent_results", [])):
+        if current_plan_version and item.get("plan_version") != current_plan_version:
+            continue
+        if item.get("source_module") == "数学证明 Agent" and item.get("status") == "success":
+            return item
+    return None
+
+
+def _local_proof_fallback_complete_action(data: dict[str, Any], proof_result: dict[str, Any]) -> dict[str, Any]:
+    task = proof_result.get("task", {})
+    if task.get("theorem_name") == "local_proof_checkpoint":
+        return _main_llm_unavailable_after_checkpoint_action(data)
+    goal = str(data.get("mainline", {}).get("current_goal") or "").strip()
+    theorem_name = str(task.get("theorem_name") or "已验证局部 lemma")
+    summary = "已完成一个 Lean 局部证明检查点，但主 LLM 当前不可用，无法可靠生成完整最终报告。"
+    report = (
+        "# 阶段报告\n\n"
+        f"目标：{goal}\n\n"
+        f"Lean 已验证局部 theorem：`{theorem_name}`。\n\n"
+        "当前报告由本地保守调度生成：它只确认已有局部 Lean 结果，不把局部结果冒充完整证明。"
+    )
+    return {
+        "action_type": "complete",
+        "payload": {
+            "summary": summary,
+            "report_markdown": report,
+            "download_filename": "CryptoAutoProver_partial_report.md",
+        },
+    }
+
+
+def _main_llm_unavailable_after_checkpoint_action(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "action_type": "request_user_intervention",
+        "payload": {
+            "question": "Lean 链路检查点已通过，但主 LLM 仍不可用，无法继续生成真实数学小步证明。请恢复/重试主 LLM，或提供下一个具体 lemma 目标。",
+            "affected_chain": ["branch_main"],
+            "context": {
+                "fallback_scope": "本地 fallback 只验证 Lean 链路，不会把检查点冒充原目标证明。",
+                "current_goal": str(data.get("mainline", {}).get("current_goal") or ""),
+            },
+        },
+    }
 
 
 def _has_pending_or_successful_lean(data: dict[str, Any]) -> bool:
